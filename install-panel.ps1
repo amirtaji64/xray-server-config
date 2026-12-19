@@ -463,10 +463,25 @@ $hdr = @{ 'X-CSRF-Token' = $csrf }
 $r = Invoke-RestMethod "$base/login" -Method Post -ContentType 'application/json' -WebSession $web -Headers $hdr `
        -Body (@{ username = $login.username; password = $login.password } | ConvertTo-Json)
 if (-not $r.success) { Fail "Panel login failed: $($r.msg)" }
+# 3x-ui v3.12+ rotates the CSRF token after login; refresh it on the authenticated session.
+try {
+  $csrf2 = (Invoke-RestMethod "$base/csrf-token" -WebSession $web).obj
+  if ($csrf2) { $hdr = @{ 'X-CSRF-Token' = $csrf2 } }
+} catch {}
 function Api($path, $body, [switch]$Form) {
   $p = @{ Uri = "$base$path"; Method = 'Post'; WebSession = $web; Headers = $hdr }
   if ($Form) { $p.Body = $body } elseif ($null -ne $body) { $p.Body = ($body | ConvertTo-Json -Depth 20); $p.ContentType = 'application/json' }
-  $res = Invoke-RestMethod @p
+  try {
+    $res = Invoke-RestMethod @p
+  } catch {
+    # Retry once with a fresh CSRF token if the panel rotated it
+    $status = try { [int]$_.Exception.Response.StatusCode } catch { 0 }
+    if ($status -eq 403) {
+      $fresh = (Invoke-RestMethod "$base/csrf-token" -WebSession $web).obj
+      if ($fresh) { $script:hdr = @{ 'X-CSRF-Token' = $fresh }; $p.Headers = $script:hdr }
+      $res = Invoke-RestMethod @p
+    } else { throw }
+  }
   if (-not $res.success) { Fail "API $path failed: $($res.msg)" }
   $res.obj
 }

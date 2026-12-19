@@ -34,6 +34,10 @@ function Panel($path, [switch]$Post) {
         $script:csrfHdr = @{ 'X-CSRF-Token' = $csrf }
         $null = Invoke-RestMethod "$base/login" -Method Post -ContentType 'application/json' -WebSession $s -Headers $script:csrfHdr `
                   -Body (@{ username = $login.username; password = $login.password } | ConvertTo-Json) -TimeoutSec 10
+        try {
+          $csrf2 = (Invoke-RestMethod "$base/csrf-token" -WebSession $s -TimeoutSec 10).obj
+          if ($csrf2) { $script:csrfHdr = @{ 'X-CSRF-Token' = $csrf2 } }
+        } catch {}
         $script:session = $s
       }
       $r = if ($Post) { Invoke-RestMethod "$base$path" -Method Post -WebSession $script:session -Headers $script:csrfHdr -TimeoutSec 20 }
