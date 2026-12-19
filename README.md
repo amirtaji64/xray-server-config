@@ -39,6 +39,26 @@ Cloudflare  (ساب‌دامنه، ابر نارنجی، SSL: Flexible)
 
 > پورت پنل (2053) روی اینترنت **بسته** است. پنل را فقط وقتی **به همین VPN وصل هستید** باز کنید: `http://<IP-سرور>:2053/<مسیر>/`. اگر VPN قطع بود: با RDP وارد سرور شوید و `http://localhost:2053/<مسیر>/` را باز کنید.
 
+### نصب هوشمند (ویزارد تعاملی — پیشنهادی برای سرور جدید یا دارای IIS)
+
+اگر می‌خواهید اسکریپت خودش **پورت‌های آزاد را پیدا کند**، به سرویس‌های فعال مثل **IIS** دست نزند و فقط موارد ضروری را بپرسد، بدون پارامتر اجرا کنید:
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol='Tls12'; & ([scriptblock]::Create((irm https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/install-panel.ps1)))
+```
+
+- **تست آزمایشی بدون هیچ تغییری روی سرور (`-DryRun`):**
+  ```powershell
+  [Net.ServicePointManager]::SecurityProtocol='Tls12'; & ([scriptblock]::Create((irm https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/install-panel.ps1))) -Domain node2.example.com -DryRun
+  ```
+- **گزارش نصب:** همیشه در `C:\x-ui\install-report.txt` (یا در حالت `-DryRun` در `%TEMP%\install-report-dryrun.txt`) ذخیره می‌شود تا اگر خطایی بود دقیقاً معلوم شود در کدام مرحله بوده است.
+- **اگر پورت `80` اشغال بود (مثلاً توسط IIS):** اسکریپت **هرگز** IIS را متوقف نمی‌کند و خودکار اولین پورت آزاد را از لیست `8080, 8880, 2052, 2082, 2086, 2095` انتخاب می‌کند. برای اتصال خودکار در کلودفلر می‌توانید `-CfToken <TOKEN>` بدهید (توکن روی دیسک یا در گزارش ذخیره نمی‌شود).
+- **حداقل دسترسی لازم برای Cloudflare API Token (فقط روی همان دامنه):**
+  - `Zone` → `Zone` → `Read`
+  - `Zone` → `DNS` → `Edit`
+  - `Zone` → `Origin Rules` → `Edit`
+- **IP تمیز پیش‌فرض:** با پارامتر اختیاری `-CleanIp 104.x.x.x` لینک و QR خروجی از اول با IP تمیز ساخته می‌شود (در حالی که `SNI` و `Host` روی دامنه می‌ماند).
+
 ### نصب ساده (بدون پنل، یک کاربر)
 
 اگر مدیریت کاربر لازم ندارید: همان دستور بالا با `install.ps1` به جای `install-panel.ps1`. Xray در `C:\Xray` با تسک `Xray`.

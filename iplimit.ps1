@@ -77,8 +77,21 @@ function Check-Warp {
   }
 }
 
+function Get-ApiServer {
+  try {
+    $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+    $api = $cfg.inbounds | Where-Object tag -eq 'api' | Select-Object -First 1
+    if ($api -and $api.port) {
+      $listen = if ($api.listen) { $api.listen } else { '127.0.0.1' }
+      return "${listen}:$($api.port)"
+    }
+  } catch {}
+  return '127.0.0.1:62789'
+}
+
 function Get-OnlineIps($email) {
-  $out = & $xray api statsonlineiplist --server=127.0.0.1:62789 -email $email 2>$null
+  $apiSrv = Get-ApiServer
+  $out = & $xray api statsonlineiplist --server=$apiSrv -email $email 2>$null
   if (-not $out) { return @() }
   $j = ($out -join "`n") | ConvertFrom-Json
   if (-not $j.ips) { return @() }
@@ -101,8 +114,9 @@ function Apply-Bans($bans) {
   if ($cfg.routing.balancers) { $routing.balancers = $cfg.routing.balancers }
   $tmp = Join-Path $env:TEMP 'iplimit-rules.json'
   [pscustomobject]@{ routing = $routing } | ConvertTo-Json -Depth 20 | Set-Content $tmp -Encoding ascii
-  $res = & $xray api adrules --server=127.0.0.1:62789 $tmp 2>&1
-  if ($LASTEXITCODE -ne 0) { Log "adrules failed: $res"; return $false }
+  $apiSrv = Get-ApiServer
+  $res = & $xray api adrules --server=$apiSrv $tmp 2>&1
+  if ($LASTEXITCODE -ne 0) { Log "adrules failed ($apiSrv): $res"; return $false }
   return $true
 }
 

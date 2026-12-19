@@ -1,24 +1,25 @@
 <#
 .SYNOPSIS
-  One-command installer: 3x-ui panel (user accounts with traffic / device / expiry limits) on Windows Server,
-  serving the same VLESS + WebSocket inbound behind Cloudflare. Replaces the standalone Xray from install.ps1.
+  Smart installer: 3x-ui panel (user accounts with traffic / device / expiry limits) on Windows Server,
+  serving VLESS + WebSocket behind Cloudflare. Safe on servers running IIS or other web services.
 
 .DESCRIPTION
-  Run in PowerShell as Administrator:
+  Interactive wizard mode (recommended for new VPS - inspects ports, asks only what is needed):
+    [Net.ServicePointManager]::SecurityProtocol='Tls12'; & ([scriptblock]::Create((irm https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/install-panel.ps1)))
 
+  Unattended mode (100% compatible with the original one-liner):
     [Net.ServicePointManager]::SecurityProtocol='Tls12'; & ([scriptblock]::Create((irm https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/install-panel.ps1))) -Uuid <YOUR-UUID> -Domain <your.domain>
 
-  What it does (safe to run again):
-    1. Downloads the latest official 3x-ui for Windows into C:\x-ui and the latest Xray-core into it.
-    2. Sets a random panel username / password / URL path (saved in C:\x-ui\panel-login.txt, admins only).
-       The panel port is NOT opened in the firewall: open it only while connected to the VPN.
-    3. Starts 3x-ui as the "3x-ui" task (starts with Windows; a 1-minute watchdog restarts it if it stops).
-    4. Creates the VLESS + WS inbound (same port / path as before) with your UUID as the unlimited "owner"
-       account, real client IP from Cloudflare (CF-Connecting-IP) so per-account device limits work.
-    5. Routes Google through Cloudflare WARP (own free WARP account in C:\x-ui\warp-account.json).
-    6. Stops and disables the old standalone Xray task, verifies the inbound is listening.
-    7. Installs iplimit.ps1 (task "3x-ui-iplimit"): enforces each account's "Limit IP" device count,
-       which 3x-ui alone does not do on Windows.
+  Dry-run test (checks ports, services, and planned actions WITHOUT making any changes):
+    ... install-panel.ps1 -Domain node2.example.com -DryRun
+
+  Optional Cloudflare automation (when port 80 is busy on a server with IIS):
+    Pass -CfToken <TOKEN> with minimal zone permissions:
+      Zone -> Zone -> Read
+      Zone -> DNS -> Edit
+      Zone -> Origin Rules -> Edit
+    The script creates/updates ONLY the DNS record and Origin Rule for -Domain, leaving other subdomains untouched.
+    The token is NEVER written to disk or included in the report.
 
   Roll back to the standalone Xray at any time:
     'Xray','3x-ui','3x-ui-iplimit' | % { Disable-ScheduledTask $_ -EA 0 | Out-Null }
@@ -27,25 +28,55 @@
     Enable-ScheduledTask Xray; Start-ScheduledTask Xray
 #>
 param(
-  [Parameter(Mandatory = $true, HelpMessage = 'Owner UUID, e.g. the one already in your v2rayN config')]
-  [string]$Uuid,
+  [string]$Uuid = '',
   [string]$Domain = '',
   [string]$WsPath = '/api/v1/stream',
   [int]$Port = 80,
   [int]$PanelPort = 2053,
+  [int]$ProbePort = 10899,
+  [int]$PublicPort = 443,
+  [string]$Listen = '',
+  [string]$CleanIp = '',
+  [string]$CfToken = '',
   [string]$InstallDir = 'C:\x-ui',
   [switch]$NoWarp,
   [switch]$UpdatePanel,
-  [string]$IpLimitScript = 'https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/iplimit.ps1',   # URL or local path
-  [switch]$KeepStandaloneXray   # testing only: leave the old Xray task running (use a different -Port)
+  [switch]$AutoPort,
+  [switch]$Interactive,
+  [switch]$DryRun,
+  [string]$IpLimitScript = 'https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/iplimit.ps1',
+  [switch]$KeepStandaloneXray
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-function Step($n, $msg) { Write-Host "[$n/7] $msg" -ForegroundColor Cyan }
-# Startup task + a 1-minute watchdog trigger: if the process dies, it is started again within a minute.
+$Report = New-Object System.Collections.Generic.List[string]
+function Record($m) { $Report.Add(('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $m)) }
+function Step($n, $total, $msg) {
+  Write-Host "`n[$n/$total] $msg" -ForegroundColor Cyan
+  Record "=== [$n/$total] $msg ==="
+}
+function Info($msg) { Write-Host "      $msg"; Record "INFO: $msg" }
+function Warn($msg) { Write-Host "      WARNING: $msg" -ForegroundColor Yellow; Record "WARN: $msg" }
+function Ok($msg)   { Write-Host "      $msg" -ForegroundColor Green; Record "OK: $msg" }
+function Fail($msg) {
+  Write-Host "ERROR: $msg" -ForegroundColor Red
+  Record "ERROR: $msg"
+  Save-Report
+  throw $msg
+}
+
+function Save-Report {
+  try {
+    $name = if ($DryRun) { 'install-report-dryrun.txt' } else { 'install-report.txt' }
+    $targetDir = if (Test-Path $InstallDir) { $InstallDir } elseif ($DryRun) { $env:TEMP } else { New-Item -ItemType Directory -Force $InstallDir | Out-Null; $InstallDir }
+    $script:ReportPath = Join-Path $targetDir $name
+    $Report | Set-Content $script:ReportPath -Encoding UTF8
+  } catch {}
+}
+
 function Register-Watched($name, $execute, $arguments, $workDir) {
   $a = if ($arguments) { New-ScheduledTaskAction -Execute $execute -Argument $arguments -WorkingDirectory $workDir }
        else { New-ScheduledTaskAction -Execute $execute -WorkingDirectory $workDir }
@@ -55,26 +86,238 @@ function Register-Watched($name, $execute, $arguments, $workDir) {
          -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
   Register-ScheduledTask -TaskName $name -Action $a -Trigger @($boot, $watch) -Settings $s -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
 }
-function Fail($msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; throw $msg }
 function RandStr($len) { -join ((48..57) + (97..122) | Get-Random -Count $len | ForEach-Object { [char]$_ }) }
 function PortOwner($p) {
   $c = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($c) { (Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue).ProcessName }
+  if ($c) {
+    $proc = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
+    if ($proc) { return $proc.ProcessName }
+    return "PID $($c.OwningProcess)"
+  }
+  return $null
+}
+function Find-FreePort($preferred, $candidates, $allowedOwners) {
+  $owner = PortOwner $preferred
+  if (-not $owner -or ($allowedOwners -contains $owner)) { return [pscustomobject]@{ Port = $preferred; Changed = $false; BusyBy = $null } }
+  foreach ($c in $candidates) {
+    if (-not (PortOwner $c)) { return [pscustomobject]@{ Port = $c; Changed = $true; BusyBy = $owner } }
+  }
+  Fail "No free port found (tried $preferred and $($candidates -join ', ')). Specify one with -Port / -PanelPort / -ProbePort."
+}
+function Get-RootZone($hostName) {
+  $parts = $hostName.Trim().TrimEnd('.') -split '\.'
+  if ($parts.Count -lt 2) { return $null }
+  # Handle common 2-level ccTLDs if needed; API search also handles longer suffixes
+  return ($parts[($parts.Count - 2)..($parts.Count - 1)] -join '.')
+}
+function Set-CloudflareDnsAndOriginRule($token, $fqdn, $originIp, $originPort) {
+  $headers = @{ 'Authorization' = "Bearer $token"; 'Content-Type' = 'application/json' }
+  $cfBase = 'https://api.cloudflare.com/client/v4'
+
+  # 1. Resolve Zone ID (try progressively shorter suffixes so co.uk / ac.ir etc. also work)
+  $parts = $fqdn.Trim().TrimEnd('.') -split '\.'
+  $zone = $null
+  for ($i = 0; $i -le $parts.Count - 2; $i++) {
+    $candidate = ($parts[$i..($parts.Count - 1)] -join '.')
+    $zr = Invoke-RestMethod -Uri "$cfBase/zones?name=$candidate" -Headers $headers -TimeoutSec 15
+    if ($zr.success -and $zr.result -and $zr.result.Count -gt 0) { $zone = $zr.result[0]; break }
+  }
+  if (-not $zone) { throw "Could not find Cloudflare zone for '$fqdn'. Check token permission: Zone -> Zone -> Read." }
+  $zoneId = $zone.id
+  Info "Cloudflare zone matched: $($zone.name) ($zoneId)"
+
+  # 2. Create or update proxied A record (orange cloud) for this subdomain ONLY
+  $dr = Invoke-RestMethod -Uri "$cfBase/zones/$zoneId/dns_records?type=A&name=$fqdn" -Headers $headers -TimeoutSec 15
+  $dnsBody = @{ type = 'A'; name = $fqdn; content = $originIp; ttl = 1; proxied = $true } | ConvertTo-Json
+  if ($dr.success -and $dr.result -and $dr.result.Count -gt 0) {
+    $recId = $dr.result[0].id
+    $ur = Invoke-RestMethod -Method Put -Uri "$cfBase/zones/$zoneId/dns_records/$recId" -Headers $headers -Body $dnsBody -TimeoutSec 15
+    if (-not $ur.success) { throw "DNS update failed: $($ur.errors | ConvertTo-Json -Compress)" }
+    Ok "Cloudflare DNS updated: A $fqdn -> $originIp (Proxied / orange cloud)"
+  } else {
+    $cr = Invoke-RestMethod -Method Post -Uri "$cfBase/zones/$zoneId/dns_records" -Headers $headers -Body $dnsBody -TimeoutSec 15
+    if (-not $cr.success) { throw "DNS create failed: $($cr.errors | ConvertTo-Json -Compress)" }
+    Ok "Cloudflare DNS created: A $fqdn -> $originIp (Proxied / orange cloud)"
+  }
+
+  # 3. If origin port is not 80, add/update Origin Rule for THIS host only (preserve all other rules!)
+  if ($originPort -ne 80) {
+    $expr = "http.host eq `"$fqdn`""
+    $desc = "xray-panel-$fqdn-port-$originPort"
+    $newRule = [ordered]@{
+      expression        = $expr
+      description       = $desc
+      action            = 'route'
+      enabled           = $true
+      action_parameters = [ordered]@{ origin = [ordered]@{ port = [int]$originPort } }
+    }
+    $rsList = Invoke-RestMethod -Uri "$cfBase/zones/$zoneId/rulesets" -Headers $headers -TimeoutSec 15
+    $originRs = $null
+    if ($rsList.success -and $rsList.result) {
+      $originRs = $rsList.result | Where-Object { $_.phase -eq 'http_request_origin' } | Select-Object -First 1
+    }
+    if (-not $originRs) {
+      $createBody = @{ name = 'Origin rules'; kind = 'zone'; phase = 'http_request_origin'; rules = @($newRule) } | ConvertTo-Json -Depth 10
+      $cr = Invoke-RestMethod -Method Post -Uri "$cfBase/zones/$zoneId/rulesets" -Headers $headers -Body $createBody -TimeoutSec 15
+      if (-not $cr.success) { throw "Origin Ruleset create failed: $($cr.errors | ConvertTo-Json -Compress)" }
+      Ok "Cloudflare Origin Rule created: $fqdn -> origin port $originPort"
+    } else {
+      $detail = Invoke-RestMethod -Uri "$cfBase/zones/$zoneId/rulesets/$($originRs.id)" -Headers $headers -TimeoutSec 15
+      $existingRules = @()
+      if ($detail.success -and $detail.result -and $detail.result.rules) {
+        $existingRules = @($detail.result.rules | Where-Object { $_.expression -ne $expr })
+      }
+      $allRules = @($existingRules + $newRule)
+      $putBody = @{ rules = $allRules } | ConvertTo-Json -Depth 10
+      $pr = Invoke-RestMethod -Method Put -Uri "$cfBase/zones/$zoneId/rulesets/$($originRs.id)" -Headers $headers -Body $putBody -TimeoutSec 15
+      if (-not $pr.success) { throw "Origin Rule update failed: $($pr.errors | ConvertTo-Json -Compress)" }
+      Ok "Cloudflare Origin Rule updated: $fqdn -> origin port $originPort (other rules preserved: $($existingRules.Count))"
+    }
+  } else {
+    Info "Origin port is 80; no Cloudflare Origin Rule needed."
+  }
 }
 
+$TotalSteps = 8
+$WizardMode = $Interactive -or ((-not $DryRun) -and ([string]::IsNullOrWhiteSpace($Uuid) -or [string]::IsNullOrWhiteSpace($Domain)))
+$AutoPick = $AutoPort -or $WizardMode -or $DryRun
+
+Record "Start install-panel.ps1 (Wizard=$WizardMode, DryRun=$DryRun, AutoPick=$AutoPick, InstallDir=$InstallDir)"
+
+if (-not $DryRun) {
+  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if (-not $isAdmin) { Fail 'Run PowerShell as Administrator (right-click > Run as Administrator).' }
+}
+
+if (-not $WsPath.StartsWith('/')) { $WsPath = "/$WsPath" }
+
+# --- 1. Pre-flight environment & port scan (read-only) -------------------------
+Step 1 $TotalSteps 'Pre-flight check (services & ports)'
+$publicIp = try { (Invoke-RestMethod 'https://api.ipify.org' -TimeoutSec 10).Trim() } catch { '<server-ip>' }
+$osCaption = try { (Get-CimInstance Win32_OperatingSystem).Caption } catch { 'Windows' }
+Info "OS: $osCaption | Public IP: $publicIp | InstallDir: $InstallDir"
+
+$detectedServices = @()
+foreach ($svcName in 'W3SVC', 'nginx', 'Apache2.4', 'caddy') {
+  $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+  if ($svc -and $svc.Status -eq 'Running') { $detectedServices += "$svcName (Running)" }
+}
+foreach ($procName in '3x-ui', 'xray', 'xray-windows-amd64') {
+  if (Get-Process -Name $procName -ErrorAction SilentlyContinue) { $detectedServices += "$procName (Running)" }
+}
+if ($detectedServices.Count) { Info "Detected active services: $($detectedServices -join ', ')" }
+else { Info "No conflicting web/proxy services detected." }
+
+$existingDb = Test-Path (Join-Path $InstallDir 'x-ui.db')
+if ($existingDb) { Info "Existing 3x-ui database found ($InstallDir\x-ui.db) - accounts will be preserved." }
+
+$allowedInboundOwners = @('xray-windows-amd64')
+if (-not $KeepStandaloneXray) { $allowedInboundOwners += 'xray' }
+
+$inboundPick = if ($AutoPick) {
+  Find-FreePort $Port @(8080, 8880, 2052, 2082, 2086, 2095) $allowedInboundOwners
+} else {
+  [pscustomobject]@{ Port = $Port; Changed = $false; BusyBy = (PortOwner $Port) }
+}
+$panelPick = if ($AutoPick) {
+  Find-FreePort $PanelPort (2054..2099) @('3x-ui')
+} else {
+  [pscustomobject]@{ Port = $PanelPort; Changed = $false; BusyBy = (PortOwner $PanelPort) }
+}
+$probePick = if ($AutoPick) {
+  Find-FreePort $ProbePort (10900..10950) @('xray-windows-amd64')
+} else {
+  [pscustomobject]@{ Port = $ProbePort; Changed = $false; BusyBy = (PortOwner $ProbePort) }
+}
+
+$Port = $inboundPick.Port
+$PanelPort = $panelPick.Port
+$ProbePort = $probePick.Port
+
+if ($inboundPick.Changed) { Warn "Requested inbound port was busy by '$($inboundPick.BusyBy)'. Selected FREE port: $Port (existing service untouched)." }
+else { Ok "Inbound port $Port is available." }
+
+if ($panelPick.Changed) { Warn "Requested panel port was busy by '$($panelPick.BusyBy)'. Selected FREE port: $PanelPort." }
+else { Ok "Panel port $PanelPort is available." }
+
+if ($probePick.Changed) { Warn "Requested WARP probe port was busy by '$($probePick.BusyBy)'. Selected FREE port: $ProbePort." }
+else { Ok "WARP probe port $ProbePort is available." }
+
+# If non-interactive and NOT AutoPick, fail early if ports are occupied by someone else
+if (-not $AutoPick -and -not $DryRun) {
+  $oIn = PortOwner $Port
+  if ($oIn -and ($allowedInboundOwners -notcontains $oIn)) {
+    Fail "Port $Port is used by '$oIn'. Re-run with -AutoPort (or -Port 8080) so '$oIn' stays untouched."
+  }
+}
+
+# --- 2. Interactive inputs (only when needed) ---------------------------------
+if ($WizardMode) {
+  Write-Host "`n--- Installer Inputs (press Enter for defaults) ---" -ForegroundColor Yellow
+  if ([string]::IsNullOrWhiteSpace($Domain)) {
+    $Domain = (Read-Host "Subdomain for THIS VPS (e.g. node2.helpforyou.ir; use a new subdomain for a 2nd VPS)").Trim()
+  }
+  if ([string]::IsNullOrWhiteSpace($Uuid)) {
+    $uIn = (Read-Host "Owner UUID (press Enter to generate a new UUID)").Trim()
+    if ($uIn) { $Uuid = $uIn } else { $Uuid = [guid]::NewGuid().ToString(); Info "Generated new UUID: $Uuid" }
+  }
+  if ([string]::IsNullOrWhiteSpace($CleanIp)) {
+    $cIn = (Read-Host "Optional Cloudflare Clean IP for generated links (Enter to skip)").Trim()
+    if ($cIn) { $CleanIp = $cIn }
+  }
+  if (-not $NoWarp) {
+    $wIn = (Read-Host "Enable Cloudflare WARP for Google traffic? [Y/n]").Trim()
+    if ($wIn -match '^(n|no)$') { $NoWarp = $true }
+  }
+  if ($Port -ne 80 -and [string]::IsNullOrWhiteSpace($CfToken) -and -not [string]::IsNullOrWhiteSpace($Domain)) {
+    Write-Host "      Port 80 is busy, so this VPS will use port $Port." -ForegroundColor Yellow
+    Write-Host "      Cloudflare needs DNS + an Origin Rule for '$Domain' -> port $Port." -ForegroundColor Yellow
+    Write-Host "      Token permissions: Zone:Read, DNS:Edit, Origin Rules:Edit (only for your domain)." -ForegroundColor DarkGray
+    $tIn = (Read-Host "Cloudflare API Token to configure automatically (Enter to skip & do manually)").Trim()
+    if ($tIn) { $CfToken = $tIn }
+  }
+}
+
+# Default UUID in DryRun if omitted
+if ($DryRun -and [string]::IsNullOrWhiteSpace($Uuid)) { $Uuid = [guid]::NewGuid().ToString(); Info "DryRun generated sample UUID: $Uuid" }
+if ([string]::IsNullOrWhiteSpace($Uuid)) { Fail 'UUID is required (pass -Uuid <GUID> or run interactively).' }
 $guid = [guid]::Empty
 if (-not [guid]::TryParse($Uuid, [ref]$guid)) { Fail "'$Uuid' is not a valid UUID (format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)." }
 $Uuid = $guid.ToString()
-if (-not $WsPath.StartsWith('/')) { $WsPath = "/$WsPath" }
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Fail 'Run PowerShell as Administrator (right-click > Run as Administrator).' }
+
+$linkHost = if ($Domain) { $Domain } else { '<your.domain>' }
+$linkAddr = if ($CleanIp) { $CleanIp } else { $linkHost }
+$shareLink = "vless://$Uuid@${linkAddr}:${PublicPort}?encryption=none&security=tls&sni=$linkHost&fp=firefox&alpn=http%2F1.1&type=ws&host=$linkHost&path=$([uri]::EscapeDataString($WsPath))#owner"
+
+# --- DryRun exit ---------------------------------------------------------------
+if ($DryRun) {
+  Step 2 $TotalSteps 'DRY RUN - Planned Actions (no changes made)'
+  Info "Would install/update 3x-ui + Xray-core + iplimit.ps1 in: $InstallDir"
+  Info "Would preserve existing services (IIS/W3SVC untouched): $($detectedServices -join ', ')"
+  Info "Would configure VLESS + WS inbound: listen='$(if ($Listen) { $Listen } else { '0.0.0.0' })', port=$Port, path='$WsPath'"
+  Info "Would configure Panel: port=$PanelPort (closed to internet, random credentials saved to $InstallDir\panel-login.txt)"
+  Info "Would configure WARP: $(if ($NoWarp) { 'DISABLED' } else { "ENABLED (probe on 127.0.0.1:$ProbePort)" })"
+  Info "Would open Windows Firewall TCP port: $Port (ONLY inbound port; panel port stays closed)"
+  if ($CfToken -and $Domain) {
+    Info "Would call Cloudflare API: A $Domain -> $publicIp (proxied) $(if ($Port -ne 80) { "+ Origin Rule -> port $Port" } else { '(no Origin Rule needed)' })"
+  } elseif ($Port -ne 80 -and $Domain) {
+    Warn "No -CfToken provided. After install, create Cloudflare DNS (A $Domain -> $publicIp, Proxied) + Origin Rule ($Domain -> port $Port)."
+  } elseif ($Domain) {
+    Info "Cloudflare manual check: DNS A $Domain -> $publicIp (Proxied), SSL/TLS = Flexible, WebSockets = On"
+  }
+  Info "Planned owner link: $shareLink"
+  Save-Report
+  Write-Host "`nDRY RUN COMPLETE. Zero changes were made." -ForegroundColor Green
+  if ($script:ReportPath) { Write-Host "Report saved to: $script:ReportPath" -ForegroundColor Cyan }
+  return
+}
 
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 $exe = Join-Path $InstallDir '3x-ui.exe'
 $loginFile = Join-Path $InstallDir 'panel-login.txt'
 
-# --- 1. Download 3x-ui ---------------------------------------------------------
-Step 1 '3x-ui panel'
+# --- 2. Download 3x-ui & Xray-core --------------------------------------------
+Step 2 $TotalSteps 'Download 3x-ui & Xray-core'
 if ($UpdatePanel -or -not (Test-Path $exe)) {
   $rel = Invoke-RestMethod 'https://api.github.com/repos/MHSanaei/3x-ui/releases/latest' -Headers @{ 'User-Agent' = 'xui-installer' }
   $asset = $rel.assets | Where-Object name -eq 'x-ui-windows-amd64.zip'
@@ -88,12 +331,11 @@ if ($UpdatePanel -or -not (Test-Path $exe)) {
   Start-Sleep 2
   Copy-Item (Join-Path $tmp 'x-ui\*') $InstallDir -Recurse -Force
   Remove-Item $zip, $tmp -Recurse -Force
-  Write-Host "      Installed 3x-ui $($rel.tag_name)"
+  Ok "Installed 3x-ui $($rel.tag_name)"
 } else {
-  Write-Host '      Already installed (use -UpdatePanel to update).'
+  Info '3x-ui already installed (use -UpdatePanel to update).'
 }
-# The Xray bundled with 3x-ui can lag behind (26.10.21 breaks the WARP outbound unless loglevel=debug),
-# so always run the latest official Xray-core.
+
 $coreExe = Join-Path $InstallDir 'bin\xray-windows-amd64.exe'
 $xrel = Invoke-RestMethod 'https://api.github.com/repos/XTLS/Xray-core/releases/latest' -Headers @{ 'User-Agent' = 'xui-installer' }
 $have = if (Test-Path $coreExe) { 'v' + (& $coreExe version | Select-Object -First 1).Split(' ')[1] } else { '' }
@@ -102,20 +344,20 @@ if ($have -ne $xrel.tag_name) {
   Invoke-WebRequest ($xrel.assets | Where-Object name -eq 'Xray-windows-64.zip').browser_download_url -OutFile $zip -UseBasicParsing
   Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
   Expand-Archive $zip -DestinationPath $tmp -Force
-  Get-Process xray-windows-amd64 -ErrorAction SilentlyContinue | Stop-Process -Force   # 3x-ui restarts it
+  Get-Process xray-windows-amd64 -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep 1
   Copy-Item (Join-Path $tmp 'xray.exe') $coreExe -Force
   Remove-Item $zip, $tmp -Recurse -Force
-  Write-Host "      Xray-core $have -> $($xrel.tag_name)"
+  Ok "Xray-core updated: $have -> $($xrel.tag_name)"
 } else {
-  Write-Host "      Xray-core $have (latest)"
+  Info "Xray-core $have (latest)"
 }
 
-# --- 2. Panel login (random, saved locally) -------------------------------------
-Step 2 'Panel login'
+# --- 3. Panel login (random, saved locally) -----------------------------------
+Step 3 $TotalSteps 'Panel login'
 if (Test-Path $loginFile) {
   $login = Get-Content $loginFile -Raw | ConvertFrom-Json
-  Write-Host "      Reusing saved login ($loginFile)."
+  Info "Reusing saved login ($loginFile)."
 } else {
   $login = [pscustomobject]@{ username = 'admin' + (RandStr 4); password = (RandStr 20); basePath = '/' + (RandStr 12) + '/'; port = $PanelPort }
   Get-Process 3x-ui -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -126,20 +368,20 @@ if (Test-Path $loginFile) {
   if ($LASTEXITCODE -ne 0) { Fail "3x-ui setting failed: $out" }
   $login | ConvertTo-Json | Set-Content $loginFile -Encoding ascii
   icacls $loginFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
-  Write-Host "      New random login saved to $loginFile (admins only)."
+  Ok "New random login saved to $loginFile (admins only)."
 }
 
-# --- 3. Startup task ---------------------------------------------------------------
-Step 3 'Startup task'
+# --- 4. Startup task ----------------------------------------------------------
+Step 4 $TotalSteps 'Startup task (3x-ui)'
 Register-Watched '3x-ui' $exe $null $InstallDir
 if (-not (Get-Process 3x-ui -ErrorAction SilentlyContinue)) { Start-ScheduledTask -TaskName '3x-ui' }
 for ($i = 0; $i -lt 30 -and (PortOwner $login.port) -ne '3x-ui'; $i++) { Start-Sleep 1 }
 if ((PortOwner $login.port) -ne '3x-ui') { Fail "Panel did not start on port $($login.port)." }
-Write-Host "      Panel running on port $($login.port) (task '3x-ui', starts with Windows)."
+Ok "Panel running on port $($login.port) (task '3x-ui', starts with Windows)."
 
-# --- API session -----------------------------------------------------------------------
+# --- API session --------------------------------------------------------------
 $base = "http://127.0.0.1:$($login.port)$($login.basePath.TrimEnd('/'))"
-$csrf = (Invoke-RestMethod "$base/csrf-token" -SessionVariable web).obj   # every POST, including login, needs it
+$csrf = (Invoke-RestMethod "$base/csrf-token" -SessionVariable web).obj
 $hdr = @{ 'X-CSRF-Token' = $csrf }
 $r = Invoke-RestMethod "$base/login" -Method Post -ContentType 'application/json' -WebSession $web -Headers $hdr `
        -Body (@{ username = $login.username; password = $login.password } | ConvertTo-Json)
@@ -152,16 +394,19 @@ function Api($path, $body, [switch]$Form) {
   $res.obj
 }
 
-# --- 4. Inbound + owner account -------------------------------------------------------
-Step 4 'VLESS inbound'
+# --- 5. Inbound + owner account -----------------------------------------------
+Step 5 $TotalSteps 'VLESS inbound'
 $stream = [ordered]@{
   network = 'ws'; security = 'none'
   wsSettings = [ordered]@{ path = $WsPath; host = '' }
-  sockopt = [ordered]@{ trustedXForwardedFor = @('CF-Connecting-IP') }   # real client IP behind Cloudflare -> device limits work
+  sockopt = [ordered]@{ trustedXForwardedFor = @('CF-Connecting-IP') }
 }
-if ($Domain) { $stream.externalProxy = @([ordered]@{ forceTls = 'tls'; dest = $Domain; port = 443; remark = '' }) }   # share links use domain:443 TLS
+if ($Domain -or $CleanIp) {
+  $dest = if ($CleanIp) { $CleanIp } else { $Domain }
+  $stream.externalProxy = @([ordered]@{ forceTls = 'tls'; dest = $dest; port = $PublicPort; remark = '' })
+}
 $inbound = [ordered]@{
-  enable = $true; remark = 'vless-ws-cloudflare'; listen = ''; port = $Port; protocol = 'vless'; expiryTime = 0; total = 0
+  enable = $true; remark = 'vless-ws-cloudflare'; listen = $Listen; port = $Port; protocol = 'vless'; expiryTime = 0; total = 0
   settings = [ordered]@{
     clients = @([ordered]@{ id = $Uuid; email = 'owner'; enable = $true; flow = ''; limitIp = 0; totalGB = 0; expiryTime = 0
                             subId = (RandStr 16); comment = 'server owner (unlimited)'; reset = 0 })
@@ -172,36 +417,33 @@ $inbound = [ordered]@{
 }
 $existing = @(Invoke-RestMethod "$base/panel/api/inbounds/list" -WebSession $web).obj | Where-Object remark -eq 'vless-ws-cloudflare' | Select-Object -First 1
 if (-not $KeepStandaloneXray -and (PortOwner $Port) -eq 'xray') {
-  # free the port from the standalone Xray before the panel's Xray binds it
   Get-ScheduledTask -TaskName 'Xray' -ErrorAction SilentlyContinue | Disable-ScheduledTask | Out-Null
   Get-Process xray -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep 2
 }
 $owner = PortOwner $Port
 if ($owner -and $owner -ne 'xray-windows-amd64') {
-  if ($owner -eq 'xray' -and $KeepStandaloneXray) { Fail "Port $Port is used by the standalone Xray. Use another -Port for testing." }
-  Fail "Port $Port is used by '$owner'. Stop it first (IIS: Stop-Service W3SVC -Force; Set-Service W3SVC -StartupType Disabled)."
+  Fail "Port $Port is used by '$owner'. Re-run with -AutoPort (or another -Port) to leave '$owner' untouched."
 }
 if ($existing) {
   Api "/panel/api/inbounds/update/$($existing.id)" $inbound | Out-Null
-  Write-Host "      Updated existing inbound (port $Port, path $WsPath). Accounts unchanged."
+  Ok "Updated existing inbound (port $Port, path $WsPath). Accounts unchanged."
 } else {
   Api '/panel/api/inbounds/add' $inbound | Out-Null
-  Write-Host "      Created inbound (port $Port, path $WsPath) with account 'owner' = $Uuid (unlimited)."
+  Ok "Created inbound (port $Port, path $WsPath) with account 'owner' = $Uuid (unlimited)."
 }
 
-# --- 5. WARP for Google -------------------------------------------------------------------
-Step 5 'Cloudflare WARP for Google'
+# --- 6. WARP for Google -------------------------------------------------------
+Step 6 $TotalSteps 'Cloudflare WARP for Google'
 $xo = Api '/panel/api/xray/' $null
-if ($xo -is [string]) { $xo = $xo | ConvertFrom-Json }          # obj comes back as a JSON string
+if ($xo -is [string]) { $xo = $xo | ConvertFrom-Json }
 $tpl = $xo.xraySetting
 if ($tpl -is [string]) { $tpl = $tpl | ConvertFrom-Json }
 $outs = @($tpl.outbounds | Where-Object tag -ne 'warp')
 $rules = @($tpl.routing.rules | Where-Object outboundTag -ne 'warp')
 if ($NoWarp) {
-  Write-Host '      Skipped (-NoWarp).'
+  Info 'Skipped (-NoWarp).'
 } else {
-  # The panel gets its own WARP account: two Xray processes sharing one WARP key keep kicking each other off.
   $acct = $null
   $acctFile = Join-Path $InstallDir 'warp-account.json'
   if (Test-Path $acctFile) { $acct = Get-Content $acctFile -Raw | ConvertFrom-Json }
@@ -218,7 +460,7 @@ if ($NoWarp) {
         peer_public_key = $w.config.peers[0].public_key; reserved = @([Convert]::FromBase64String($w.config.client_id) | ForEach-Object { [int]$_ }) }
       $acct | ConvertTo-Json | Set-Content $acctFile -Encoding ascii
     } catch {
-      Write-Host "      WARNING: WARP registration failed ($($_.Exception.Message)). Continuing without WARP." -ForegroundColor Yellow
+      Warn "WARP registration failed ($($_.Exception.Message)). Continuing without WARP."
     }
   }
   if ($acct) {
@@ -230,56 +472,77 @@ if ($NoWarp) {
         mtu = 1280; reserved = @($acct.reserved); domainStrategy = 'ForceIPv4'
       }
     }
-    # put the Google rule right after the panel's internal api rule
     $apiRules = @($rules | Where-Object outboundTag -eq 'api')
     $other = @($rules | Where-Object outboundTag -ne 'api')
     $rules = $apiRules + @([pscustomobject][ordered]@{ type = 'field'; domain = @('geosite:google', 'domain:ipinfo.io'); outboundTag = 'warp' }) + $other
-    Write-Host '      Google -> WARP.'
+    Ok 'Google -> WARP enabled.'
   }
 }
 $tpl.outbounds = $outs
 $tpl.routing.rules = $rules
-# loopback-only socks inbound used by iplimit.ps1 to health-check WARP (never reachable from outside)
 $ins = @($tpl.inbounds | Where-Object tag -ne 'warp-probe')
 if ($outs | Where-Object tag -eq 'warp') {
-  $ins += [pscustomobject][ordered]@{ tag = 'warp-probe'; listen = '127.0.0.1'; port = 10899; protocol = 'socks'; settings = [ordered]@{ auth = 'noauth'; udp = $false } }
+  $ins += [pscustomobject][ordered]@{ tag = 'warp-probe'; listen = '127.0.0.1'; port = $ProbePort; protocol = 'socks'; settings = [ordered]@{ auth = 'noauth'; udp = $false } }
 }
 $tpl.inbounds = $ins
 Api '/panel/api/xray/update' @{ xraySetting = ($tpl | ConvertTo-Json -Depth 30) } -Form | Out-Null
 Api '/panel/api/server/restartXrayService' $null | Out-Null
 
-# --- 6. Verify -----------------------------------------------------------------------------
-Step 6 'Verify'
+# --- 7. Verify + Firewall + Cloudflare (optional) -----------------------------
+Step 7 $TotalSteps 'Verify, firewall & Cloudflare'
 for ($i = 0; $i -lt 20 -and (PortOwner $Port) -ne 'xray-windows-amd64'; $i++) { Start-Sleep 1 }
 if ((PortOwner $Port) -ne 'xray-windows-amd64') { Fail "Panel Xray is not listening on port $Port. Check: Panel > Xray logs." }
-if (-not (Get-NetFirewallRule -DisplayName "Xray TCP $Port" -ErrorAction SilentlyContinue)) {
-  New-NetFirewallRule -DisplayName "Xray TCP $Port" -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow | Out-Null
+if (-not $Listen -or $Listen -eq '0.0.0.0') {
+  if (-not (Get-NetFirewallRule -DisplayName "Xray TCP $Port" -ErrorAction SilentlyContinue)) {
+    New-NetFirewallRule -DisplayName "Xray TCP $Port" -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow | Out-Null
+  }
+  Ok "Firewall opened for TCP $Port (panel port $($login.port) stays closed to internet)."
 }
-Write-Host "      Panel Xray listening on port $Port."
+Ok "Panel Xray listening on port $Port."
 
-# --- 7. Device-limit enforcer ----------------------------------------------------------------
-Step 7 'Device-limit enforcer (Limit IP)'
+$cfOk = $false
+if ($CfToken -and $Domain -and $publicIp -ne '<server-ip>') {
+  try {
+    Set-CloudflareDnsAndOriginRule $CfToken $Domain $publicIp $Port
+    $cfOk = $true
+  } catch {
+    Warn "Cloudflare API step failed: $($_.Exception.Message)"
+    Warn "Server installation succeeded! Complete the Cloudflare step manually below."
+  }
+}
+
+# --- 8. Device-limit enforcer -------------------------------------------------
+Step 8 $TotalSteps 'Device-limit enforcer (Limit IP)'
 $ipl = Join-Path $InstallDir 'iplimit.ps1'
 if ($IpLimitScript -match '^https?://') { Invoke-WebRequest $IpLimitScript -OutFile $ipl -UseBasicParsing } else { Copy-Item $IpLimitScript $ipl -Force }
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'iplimit\.ps1' |
-  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }   # restart with the new version
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Register-Watched '3x-ui-iplimit' 'powershell.exe' "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ipl`"" $InstallDir
 Start-ScheduledTask -TaskName '3x-ui-iplimit'
-Write-Host "      Running (task '3x-ui-iplimit', log $InstallDir\log\iplimit.log)."
+Ok "Running (task '3x-ui-iplimit', log $InstallDir\log\iplimit.log)."
 
-$ip = try { Invoke-RestMethod 'https://api.ipify.org' -TimeoutSec 10 } catch { '<server-ip>' }
-$d = if ($Domain) { $Domain } else { '<your.domain>' }
+Save-Report
+
 Write-Host ''
-Write-Host "Inbound OK on port $Port. Old standalone Xray task: $(if ($KeepStandaloneXray) { 'still running (test mode)' } else { 'disabled' })" -ForegroundColor Green
+Write-Host "Installation complete! Inbound OK on port $Port." -ForegroundColor Green
 Write-Host ''
-Write-Host 'PANEL (open it while CONNECTED to this VPN; the port is closed to the internet):' -ForegroundColor Yellow
-Write-Host "  URL:      http://${ip}:$($login.port)$($login.basePath)"
+Write-Host 'PANEL (open while CONNECTED to this VPN; port is closed to internet):' -ForegroundColor Yellow
+Write-Host "  URL:      http://${publicIp}:$($login.port)$($login.basePath)"
 Write-Host "  Username: $($login.username)"
 Write-Host "  Password: $($login.password)"
 Write-Host "  (saved in $loginFile)"
 Write-Host ''
-Write-Host 'Owner link (same as before):'
-Write-Host "vless://$Uuid@${d}:443?encryption=none&security=tls&sni=$d&fp=firefox&alpn=http%2F1.1&type=ws&host=$d&path=$([uri]::EscapeDataString($WsPath))#owner" -ForegroundColor Green
+if (-not $cfOk -and $Domain) {
+  Write-Host 'CLOUDFLARE (manual step):' -ForegroundColor Yellow
+  Write-Host "  1. DNS: A  $Domain -> $publicIp  (Proxied / orange cloud)"
+  Write-Host "  2. SSL/TLS: Flexible | Network -> WebSockets: On"
+  if ($Port -ne 80) {
+    Write-Host "  3. Rules -> Origin Rules: If Hostname equals '$Domain' -> Destination Port = $Port" -ForegroundColor Cyan
+  }
+  Write-Host ''
+}
+Write-Host 'Owner link:'
+Write-Host $shareLink -ForegroundColor Green
 Write-Host ''
-Write-Host 'New account: Panel > Inbounds > vless-ws-cloudflare > Add client: Email = name, Limit IP = devices, Total GB, Expiry / monthly renewal, Comment = owner details.'
-Write-Host 'Restart panel: Stop-Process -Name 3x-ui -Force  (the watchdog starts it again within 1 minute)'
+if ($script:ReportPath) { Write-Host "Install report saved to: $script:ReportPath" -ForegroundColor Cyan }
+Write-Host 'Restart panel: Stop-Process -Name 3x-ui -Force  (watchdog restarts it within 1 minute)'
