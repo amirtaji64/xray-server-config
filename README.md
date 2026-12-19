@@ -41,12 +41,13 @@ Cloudflare  (ساب‌دامنه، ابر نارنجی، SSL: Flexible)
 
 ### نصب هوشمند (ویزارد تعاملی — پیشنهادی برای سرور جدید یا دارای IIS)
 
-اگر می‌خواهید اسکریپت خودش **پورت‌های آزاد را پیدا کند**، به سرویس‌های فعال مثل **IIS** دست نزند و فقط موارد ضروری را بپرسد، بدون پارامتر اجرا کنید:
+اگر می‌خواهید اسکریپت اول **امکان‌سنجی کامل** (ویندوز، رم، دیسک، دسترسی گیت‌هاب، سرویس‌های فعال مثل IIS و پورت‌های آزاد) را انجام دهد، خلاصه تغییرات را نشان دهد و **فقط بعد از تأیید صریح شما (`y`)** دانلود و نصب را شروع کند، بدون پارامتر اجرا کنید:
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol='Tls12'; & ([scriptblock]::Create((irm https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/install-panel.ps1)))
 ```
 
+- اگر می‌خواهید بدون سؤال تأیید (برای اتوماسیون) اجرا شود، `-Yes` اضافه کنید.
 - **تست آزمایشی بدون هیچ تغییری روی سرور (`-DryRun`):**
   ```powershell
   [Net.ServicePointManager]::SecurityProtocol='Tls12'; & ([scriptblock]::Create((irm https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/install-panel.ps1))) -Domain node2.example.com -DryRun

@@ -43,6 +43,7 @@ param(
   [switch]$UpdatePanel,
   [switch]$AutoPort,
   [switch]$Interactive,
+  [switch]$Yes,
   [switch]$DryRun,
   [string]$IpLimitScript = 'https://raw.githubusercontent.com/amirtaji64/xray-server-config/main/iplimit.ps1',
   [switch]$KeepStandaloneXray
@@ -184,32 +185,77 @@ $AutoPick = $AutoPort -or $WizardMode -or $DryRun
 
 Record "Start install-panel.ps1 (Wizard=$WizardMode, DryRun=$DryRun, AutoPick=$AutoPick, InstallDir=$InstallDir)"
 
-if (-not $DryRun) {
-  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-  if (-not $isAdmin) { Fail 'Run PowerShell as Administrator (right-click > Run as Administrator).' }
-}
-
 if (-not $WsPath.StartsWith('/')) { $WsPath = "/$WsPath" }
 
-# --- 1. Pre-flight environment & port scan (read-only) -------------------------
-Step 1 $TotalSteps 'Pre-flight check (services & ports)'
+# --- 1. Pre-flight feasibility check (strictly read-only) --------------------
+Step 1 $TotalSteps 'Feasibility check (read-only: OS, RAM, disk, network, services & ports)'
 $publicIp = try { (Invoke-RestMethod 'https://api.ipify.org' -TimeoutSec 10).Trim() } catch { '<server-ip>' }
-$osCaption = try { (Get-CimInstance Win32_OperatingSystem).Caption } catch { 'Windows' }
+$osInfo = try { Get-CimInstance Win32_OperatingSystem } catch { $null }
+$osCaption = if ($osInfo) { $osInfo.Caption } else { 'Windows' }
 Info "OS: $osCaption | Public IP: $publicIp | InstallDir: $InstallDir"
 
+$checks = New-Object System.Collections.Generic.List[object]
+function Add-Check($name, $status, $detail) {
+  $checks.Add([pscustomobject]@{ Name = $name; Status = $status; Detail = $detail })
+  $color = switch ($status) { 'PASS' { 'Green' } 'WARN' { 'Yellow' } default { 'Red' } }
+  Write-Host ("      [{0}] {1}: {2}" -f $status, $name, $detail) -ForegroundColor $color
+  Record ("CHECK [{0}] {1}: {2}" -f $status, $name, $detail)
+}
+
+# OS architecture & PowerShell version
+if ([Environment]::Is64BitOperatingSystem -and $PSVersionTable.PSVersion.Major -ge 5) {
+  Add-Check 'OS & PowerShell' 'PASS' "64-bit, PS $($PSVersionTable.PSVersion)"
+} else {
+  Add-Check 'OS & PowerShell' 'FAIL' "Requires 64-bit Windows and PowerShell 5.1+"
+}
+
+# Admin check (DryRun reports status without aborting)
+$isAdminNow = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($isAdminNow) { Add-Check 'Administrator' 'PASS' 'Elevated session' }
+elseif ($DryRun) { Add-Check 'Administrator' 'WARN' 'Not elevated (OK for DryRun; required for real install)' }
+else { Add-Check 'Administrator' 'FAIL' 'Run PowerShell as Administrator' }
+
+# Disk space check
+try {
+  $driveLetter = (Split-Path -Qualifier $InstallDir).TrimEnd(':')
+  $drive = Get-PSDrive -Name $driveLetter -ErrorAction Stop
+  $freeMB = [math]::Round($drive.Free / 1MB)
+  if ($freeMB -ge 500) { Add-Check 'Disk Space' 'PASS' "${freeMB} MB free on ${driveLetter}:" }
+  elseif ($freeMB -ge 200) { Add-Check 'Disk Space' 'WARN' "Low disk space: ${freeMB} MB free on ${driveLetter}: (500 MB+ recommended)" }
+  else { Add-Check 'Disk Space' 'FAIL' "Insufficient disk space: ${freeMB} MB free on ${driveLetter}:" }
+} catch {
+  Add-Check 'Disk Space' 'WARN' "Could not determine free space for $InstallDir"
+}
+
+# Free RAM check
+if ($osInfo) {
+  $freeRamMB = [math]::Round($osInfo.FreePhysicalMemory / 1024)
+  if ($freeRamMB -ge 300) { Add-Check 'Available RAM' 'PASS' "${freeRamMB} MB free" }
+  else { Add-Check 'Available RAM' 'WARN' "Low free RAM: ${freeRamMB} MB (panel + Xray use ~100 MB)" }
+}
+
+# GitHub connectivity check (read-only HEAD/GET)
+try {
+  $null = Invoke-RestMethod 'https://api.github.com/repos/XTLS/Xray-core/releases/latest' -Headers @{ 'User-Agent' = 'xray-preflight' } -TimeoutSec 10
+  Add-Check 'GitHub Access' 'PASS' 'Reachable (downloads will work)'
+} catch {
+  Add-Check 'GitHub Access' 'FAIL' "Cannot reach api.github.com: $($_.Exception.Message)"
+}
+
+# Active sensitive services scan
 $detectedServices = @()
-foreach ($svcName in 'W3SVC', 'nginx', 'Apache2.4', 'caddy') {
+foreach ($svcName in 'W3SVC', 'nginx', 'Apache2.4', 'caddy', 'MSSQLSERVER', 'MySQL') {
   $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
   if ($svc -and $svc.Status -eq 'Running') { $detectedServices += "$svcName (Running)" }
 }
 foreach ($procName in '3x-ui', 'xray', 'xray-windows-amd64') {
   if (Get-Process -Name $procName -ErrorAction SilentlyContinue) { $detectedServices += "$procName (Running)" }
 }
-if ($detectedServices.Count) { Info "Detected active services: $($detectedServices -join ', ')" }
-else { Info "No conflicting web/proxy services detected." }
+if ($detectedServices.Count) { Add-Check 'Active Services' 'WARN' "Will be left UNTOUCHED: $($detectedServices -join ', ')" }
+else { Add-Check 'Active Services' 'PASS' 'No conflicting web/proxy/DB services detected' }
 
 $existingDb = Test-Path (Join-Path $InstallDir 'x-ui.db')
-if ($existingDb) { Info "Existing 3x-ui database found ($InstallDir\x-ui.db) - accounts will be preserved." }
+if ($existingDb) { Add-Check 'Existing 3x-ui DB' 'PASS' "$InstallDir\x-ui.db found (accounts preserved)" }
 
 $allowedInboundOwners = @('xray-windows-amd64')
 if (-not $KeepStandaloneXray) { $allowedInboundOwners += 'xray' }
@@ -234,28 +280,32 @@ $Port = $inboundPick.Port
 $PanelPort = $panelPick.Port
 $ProbePort = $probePick.Port
 
-if ($inboundPick.Changed) { Warn "Requested inbound port was busy by '$($inboundPick.BusyBy)'. Selected FREE port: $Port (existing service untouched)." }
-else { Ok "Inbound port $Port is available." }
+if ($inboundPick.Changed) { Add-Check 'Inbound Port' 'WARN' "Original busy by '$($inboundPick.BusyBy)' -> FREE port selected: $Port (Origin Rule needed)" }
+elseif (-not $AutoPick -and $inboundPick.BusyBy -and ($allowedInboundOwners -notcontains $inboundPick.BusyBy)) {
+  Add-Check 'Inbound Port' 'FAIL' "Port $Port busy by '$($inboundPick.BusyBy)'. Use -AutoPort or another -Port."
+} else { Add-Check 'Inbound Port' 'PASS' "Port $Port is available" }
 
-if ($panelPick.Changed) { Warn "Requested panel port was busy by '$($panelPick.BusyBy)'. Selected FREE port: $PanelPort." }
-else { Ok "Panel port $PanelPort is available." }
+if ($panelPick.Changed) { Add-Check 'Panel Port' 'WARN' "Original busy by '$($panelPick.BusyBy)' -> FREE port selected: $PanelPort" }
+else { Add-Check 'Panel Port' 'PASS' "Port $PanelPort is available" }
 
-if ($probePick.Changed) { Warn "Requested WARP probe port was busy by '$($probePick.BusyBy)'. Selected FREE port: $ProbePort." }
-else { Ok "WARP probe port $ProbePort is available." }
+if ($probePick.Changed) { Add-Check 'WARP Probe Port' 'WARN' "Original busy by '$($probePick.BusyBy)' -> FREE port selected: $ProbePort" }
+else { Add-Check 'WARP Probe Port' 'PASS' "Port $ProbePort is available" }
 
-# If non-interactive and NOT AutoPick, fail early if ports are occupied by someone else
-if (-not $AutoPick -and -not $DryRun) {
-  $oIn = PortOwner $Port
-  if ($oIn -and ($allowedInboundOwners -notcontains $oIn)) {
-    Fail "Port $Port is used by '$oIn'. Re-run with -AutoPort (or -Port 8080) so '$oIn' stays untouched."
-  }
+$failChecks = @($checks | Where-Object Status -eq 'FAIL')
+$warnChecks = @($checks | Where-Object Status -eq 'WARN')
+Write-Host ''
+if ($failChecks.Count -gt 0) {
+  Write-Host ("FEASIBILITY RESULT: NOT READY ({0} failed, {1} warning(s)). Zero changes were made." -f $failChecks.Count, $warnChecks.Count) -ForegroundColor Red
+  Fail "Feasibility check failed. See details above."
 }
+Write-Host ("FEASIBILITY RESULT: FEASIBLE ({0} warning(s)). Zero changes made so far." -f $warnChecks.Count) -ForegroundColor Green
+Record "FEASIBILITY RESULT: FEASIBLE ($($warnChecks.Count) warning(s))"
 
 # --- 2. Interactive inputs (only when needed) ---------------------------------
 if ($WizardMode) {
   Write-Host "`n--- Installer Inputs (press Enter for defaults) ---" -ForegroundColor Yellow
   if ([string]::IsNullOrWhiteSpace($Domain)) {
-    $Domain = (Read-Host "Subdomain for THIS VPS (e.g. node2.helpforyou.ir; use a new subdomain for a 2nd VPS)").Trim()
+    $Domain = (Read-Host "Subdomain for THIS VPS (e.g. node.example.com; use a unique subdomain per VPS)").Trim()
   }
   if ([string]::IsNullOrWhiteSpace($Uuid)) {
     $uIn = (Read-Host "Owner UUID (press Enter to generate a new UUID)").Trim()
@@ -310,6 +360,33 @@ if ($DryRun) {
   Write-Host "`nDRY RUN COMPLETE. Zero changes were made." -ForegroundColor Green
   if ($script:ReportPath) { Write-Host "Report saved to: $script:ReportPath" -ForegroundColor Cyan }
   return
+}
+
+# --- Planned Actions Summary + Confirmation Gate ------------------------------
+Write-Host "`n--- Planned Changes (nothing downloaded or modified yet) ---" -ForegroundColor Yellow
+Write-Host "  Install directory : $InstallDir"
+Write-Host "  Domain / Subdomain: $linkHost"
+Write-Host "  Inbound VLESS+WS  : $(if ($Listen) { $Listen } else { '0.0.0.0' }):$Port  (path: $WsPath)"
+Write-Host "  Panel port        : $PanelPort (closed to internet)"
+Write-Host "  WARP for Google   : $(if ($NoWarp) { 'DISABLED' } else { "ENABLED (probe 127.0.0.1:$ProbePort)" })"
+Write-Host "  Clean IP link     : $(if ($CleanIp) { $CleanIp } else { 'none (uses domain)' })"
+Write-Host "  Cloudflare API    : $(if ($CfToken -and $Domain) { 'AUTO DNS + Origin Rule' } else { 'Manual after install' })"
+Write-Host "  Existing services : $(if ($detectedServices.Count) { "$($detectedServices -join ', ') -> UNTOUCHED" } else { 'None conflicting' })"
+Write-Host "  Firewall rule     : $(if (-not $Listen -or $Listen -eq '0.0.0.0') { "Allow TCP $Port ONLY" } else { 'None (loopback only)' })"
+
+if (-not $Yes) {
+  Write-Host ''
+  $confirm = (Read-Host 'Proceed with download, installation, and startup? [y/N]').Trim()
+  if ($confirm -notmatch '^(y|yes)$') {
+    Record 'ABORTED by user at confirmation gate (zero changes made).'
+    Save-Report
+    Write-Host 'Cancelled by user. Zero files were downloaded and zero changes were made.' -ForegroundColor Yellow
+    if ($script:ReportPath) { Write-Host "Feasibility report saved to: $script:ReportPath" -ForegroundColor Cyan }
+    return
+  }
+  Record 'User confirmed proceeding with download and installation.'
+} else {
+  Record 'Auto-confirmed (-Yes flag provided).'
 }
 
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
