@@ -320,7 +320,7 @@ if ($WizardMode) {
     if ($wIn -match '^(n|no)$') { $NoWarp = $true }
   }
   if ($Port -ne 80 -and [string]::IsNullOrWhiteSpace($CfToken) -and -not [string]::IsNullOrWhiteSpace($Domain)) {
-    $cfPermJson = '[{"key":"zone","type":"read"},{"key":"dns","type":"edit"},{"key":"origin_rules","type":"edit"}]'
+    $cfPermJson = '[{"key":"zone","type":"read"},{"key":"dns","type":"edit"},{"key":"origin","type":"edit"}]'
     $cfTokenUrl = "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=$([uri]::EscapeDataString($cfPermJson))&accountId=*&zoneId=all&name=Xray-VPS-Installer"
     Write-Host "      Port 80 is busy, so this VPS will use port $Port." -ForegroundColor Yellow
     Write-Host "      Cloudflare needs DNS + an Origin Rule for '$Domain' -> port $Port." -ForegroundColor Yellow

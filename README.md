@@ -54,7 +54,7 @@ Cloudflare  (ساب‌دامنه، ابر نارنجی، SSL: Flexible)
   ```
 - **گزارش نصب:** همیشه در `C:\x-ui\install-report.txt` (یا در حالت `-DryRun` در `%TEMP%\install-report-dryrun.txt`) ذخیره می‌شود تا اگر خطایی بود دقیقاً معلوم شود در کدام مرحله بوده است.
 - **اگر پورت `80` اشغال بود (مثلاً توسط IIS):** اسکریپت **هرگز** IIS را متوقف نمی‌کند و خودکار اولین پورت آزاد را از لیست `8080, 8880, 2052, 2082, 2086, 2095` انتخاب می‌کند. برای اتصال خودکار در کلودفلر می‌توانید `-CfToken <TOKEN>` بدهید (توکن روی دیسک یا در گزارش ذخیره نمی‌شود).
-- **حداقل دسترسی لازم برای Cloudflare API Token (لینک آماده با فیلدهای پرشده — [کلیک کنید](https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22origin_rules%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Xray-VPS-Installer) و فقط روی Continue to summary بزنید):**
+- **حداقل دسترسی لازم برای Cloudflare API Token (لینک آماده با فیلدهای پرشده — [کلیک کنید](https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22origin%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Xray-VPS-Installer) و فقط روی Continue to summary بزنید):**
   - `Zone` → `Zone` → `Read`
   - `Zone` → `DNS` → `Edit`
   - `Zone` → `Origin Rules` → `Edit`
