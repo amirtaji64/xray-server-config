@@ -322,7 +322,8 @@ if ($WizardMode) {
   if ($Port -ne 80 -and [string]::IsNullOrWhiteSpace($CfToken) -and -not [string]::IsNullOrWhiteSpace($Domain)) {
     Write-Host "      Port 80 is busy, so this VPS will use port $Port." -ForegroundColor Yellow
     Write-Host "      Cloudflare needs DNS + an Origin Rule for '$Domain' -> port $Port." -ForegroundColor Yellow
-    Write-Host "      Token permissions: Zone:Read, DNS:Edit, Origin Rules:Edit (only for your domain)." -ForegroundColor DarkGray
+    Write-Host "      Create a token here: https://dash.cloudflare.com/profile/api-tokens" -ForegroundColor Cyan
+    Write-Host "      (Create Token -> Custom Token -> Specific zone -> Zone:Read, DNS:Edit, Origin Rules:Edit)" -ForegroundColor DarkGray
     $tIn = (Read-Host "Cloudflare API Token to configure automatically (Enter to skip & do manually)").Trim()
     if ($tIn) { $CfToken = $tIn }
   }
